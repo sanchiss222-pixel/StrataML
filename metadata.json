@@ -1,0 +1,6 @@
+{
+  "name": "StrataML Advisor",
+  "description": "Executive AI data science and business analytics advisor for automated dataset profiling, machine learning algorithm selection, and strategic recommendations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
