@@ -3,8 +3,13 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
-import type { AnalyzeRequestPayload, AIAdvisoryReport } from './shared/types.ts';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type {
+  AIAdvisoryReport,
+  AnalyzeRequestPayload,
+  DatasetChatMessage,
+  GeminiAnalysisResult,
+} from './shared/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,15 +38,20 @@ const advisoryResponseSchema = {
     datasetOverview: {
       type: Type.OBJECT,
       properties: {
-        inferredDomain: { type: Type.STRING, description: 'Business or scientific domain inferred from columns and sample rows.' },
-        executiveSummary: { type: Type.STRING, description: 'Concise 2-3 sentence executive diagnosis of dataset structure, signal quality, and modeling potential.' },
+        inferredDomain: { type: Type.STRING },
+        executiveSummary: { type: Type.STRING },
         dataReadinessLevel: {
           type: Type.STRING,
           enum: ['Production-Ready', 'Moderate Cleaning Needed', 'Heavy Preprocessing Required'],
         },
-        readinessRationale: { type: Type.STRING, description: 'Specific reasoning referencing missingness, duplicates, data types, and sample size.' },
+        readinessRationale: { type: Type.STRING },
       },
-      required: ['inferredDomain', 'executiveSummary', 'dataReadinessLevel', 'readinessRationale'],
+      required: [
+        'inferredDomain',
+        'executiveSummary',
+        'dataReadinessLevel',
+        'readinessRationale',
+      ],
     },
     preprocessingPlan: {
       type: Type.OBJECT,
@@ -153,18 +163,30 @@ const advisoryResponseSchema = {
               properties: {
                 rank: { type: Type.INTEGER },
                 algorithmName: { type: Type.STRING },
+                objectiveMatched: { type: Type.STRING },
+                suitabilityScore: { type: Type.INTEGER },
                 isTopPick: { type: Type.BOOLEAN },
                 fitSummary: { type: Type.STRING },
                 technicalJustification: { type: Type.STRING },
+                pros: { type: Type.ARRAY, items: { type: Type.STRING } },
+                cons: { type: Type.ARRAY, items: { type: Type.STRING } },
+                trainingSpeed: { type: Type.STRING, enum: ['Fast', 'Moderate', 'Slow'] },
+                idealUseCase: { type: Type.STRING },
                 hyperparameterFocus: { type: Type.ARRAY, items: { type: Type.STRING } },
                 interpretabilityLevel: { type: Type.STRING, enum: ['High', 'Medium', 'Low'] },
               },
               required: [
                 'rank',
                 'algorithmName',
+                'objectiveMatched',
+                'suitabilityScore',
                 'isTopPick',
                 'fitSummary',
                 'technicalJustification',
+                'pros',
+                'cons',
+                'trainingSpeed',
+                'idealUseCase',
                 'hyperparameterFocus',
                 'interpretabilityLevel',
               ],
@@ -238,84 +260,122 @@ const advisoryResponseSchema = {
   ],
 };
 
-function buildAnalysisPrompt(payload: AnalyzeRequestPayload): string {
-  const columnDescriptions = payload.columns.map((col) => {
-    const base = {
-      name: col.name,
-      inferredType: col.inferredType,
-      missingCount: col.missingCount,
-      missingPct: Number(col.missingPct.toFixed(2)),
-      uniqueCount: col.uniqueCount,
-      nonMissingCount: col.nonMissingCount,
-      sampleValues: col.sampleValues,
-    };
-    if (col.numericStats) {
-      return { ...base, numericStats: col.numericStats };
-    }
-    if (col.dateStats) {
-      return { ...base, dateStats: col.dateStats };
-    }
-    if (col.topValues) {
-      return { ...base, topValues: col.topValues };
-    }
-    return base;
-  });
-
-  return JSON.stringify(
-    {
-      fileName: payload.fileName,
-      datasetMetrics: {
-        totalRows: payload.rowCount,
-        totalColumns: payload.columnCount,
-        duplicateRows: payload.duplicateRowCount,
-        overallCompletenessPct: Number(payload.overallCompletenessPct.toFixed(2)),
-      },
-      columnProfiles: columnDescriptions,
-      first15SampleRows: payload.sampleRows.slice(0, 15),
-    },
-    null,
-    2,
-  );
+function truncateValue(val: string | number | boolean | null): string | number | boolean | null {
+  if (typeof val === 'string' && val.length > 40) {
+    return `${val.slice(0, 37)}...`;
+  }
+  return val;
 }
 
-async function sleep(ms: number) {
+function buildCompactAnalysisPayload(payload: AnalyzeRequestPayload): string {
+  const columns = payload.columns.map((col) => {
+    const entry: Record<string, unknown> = {
+      name: col.name,
+      type: col.inferredType,
+      missingPct: Number(col.missingPct.toFixed(1)),
+      unique: col.uniqueCount,
+    };
+    if (col.numericStats) {
+      entry.min = col.numericStats.min;
+      entry.max = col.numericStats.max;
+      entry.mean = Number(col.numericStats.mean.toFixed(2));
+    } else if (col.dateStats) {
+      entry.min = col.dateStats.minDate;
+      entry.max = col.dateStats.maxDate;
+    } else if (col.topValues && col.topValues.length > 0) {
+      entry.top3 = col.topValues.slice(0, 3).map((t) => `${truncateValue(t.value)} (${t.pct}%)`);
+    }
+    return entry;
+  });
+
+  const sampleRows = payload.sampleRows.slice(0, 5).map((row) => {
+    const compact: Record<string, string | number | boolean | null> = {};
+    for (const [k, v] of Object.entries(row)) {
+      compact[k] = truncateValue(v);
+    }
+    return compact;
+  });
+
+  return JSON.stringify({
+    file: payload.fileName,
+    rows: payload.rowCount,
+    cols: payload.columnCount,
+    duplicates: payload.duplicateRowCount,
+    completenessPct: payload.overallCompletenessPct,
+    columns,
+    sampleRows,
+  });
+}
+
+function parseGeminiJsonResponse(rawText: string): AIAdvisoryReport {
+  let cleaned = rawText.trim();
+  cleaned = cleaned
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(cleaned) as AIAdvisoryReport;
+  } catch (firstErr) {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as AIAdvisoryReport;
+      } catch {
+        // Fall through
+      }
+    }
+    const reason = firstErr instanceof Error ? firstErr.message : 'Invalid JSON format';
+    throw new Error(`Could not parse structured AI response as JSON (${reason}).`);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function generateAdvisoryWithRetry(
+function buildConfigForModel(model: string, systemInstruction: string): Record<string, unknown> {
+  const baseConfig: Record<string, unknown> = {
+    systemInstruction,
+    responseMimeType: 'application/json',
+    responseSchema: advisoryResponseSchema,
+  };
+
+  if (model === 'gemini-2.5-flash') {
+    baseConfig.thinkingConfig = { thinkingBudget: 0 };
+  } else if (model === 'gemini-4-hydrogen') {
+    baseConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+  }
+  return baseConfig;
+}
+
+async function generateAdvisoryServerSide(
   ai: GoogleGenAI,
   payload: AnalyzeRequestPayload,
-  maxRetries = 2,
-): Promise<AIAdvisoryReport> {
-  const systemInstruction = `You are a Principal Data Scientist, Machine Learning Architect, and Executive Analytics Advisor.
-Analyze the provided tabular dataset metadata summary (exact column schema, types, missingness, cardinality, summary statistics, and first 15 sample rows).
-Every single recommendation MUST be strictly grounded in the actual column names, row count, data types, distributions, and domain signals observed in THIS specific dataset.
-Do NOT invent column names that do not exist in the dataset.
-Do NOT apply a generic boilerplate list of algorithms—choose and rank algorithms dynamically based on dataset size (n=${payload.rowCount}), feature count (p=${payload.columnCount}), mix of numeric/categorical/temporal features, cardinality, class/target characteristics, outliers, missingness, and interpretability needs.
+): Promise<GeminiAnalysisResult> {
+  const systemInstruction = `You are a Principal Data Scientist & Executive Analytics Advisor.
+Analyze the compact dataset schema summary and 5 sample rows strictly using actual column names.
+CRITICAL SPEED & BREVITY RULES:
+- Keep every rationale, justification, preprocessing tip, and business bullet crisp, punchy, and actionable (1–2 short sentences max).
+- Include 3 analytical objectives, each with 3 ranked algorithms ordered 1, 2, 3 (rank 1 has isTopPick=true).
+- For each algorithm provide 2 concise pros, 2 concise cons, trainingSpeed, idealUseCase, suitabilityScore (1-100), and 2-3 hyperparameterFocus items.
+- Provide 4–5 statistical techniques and 3–4 assumptions/risks.`;
 
-Requirements for each section:
-1. datasetOverview: Identify the exact domain, readiness level, and concrete rationale.
-2. preprocessingPlan: Specify exact missing-value imputation strategies for columns with missing values (or note zero-missingness columns if none are missing and advise defensive pipeline imputation), outlier handling on specific numeric columns, categorical encoding methods matched to column cardinality (e.g., One-Hot vs Target/Frequency Encoding), scaling/normalization needs, and 3-5 domain-specific feature engineering ideas using actual column names.
-3. analyticalObjectives: Identify 3 to 4 distinct, high-value analytical objectives (such as Supervised Classification, Regression, Clustering/Segmentation, Time-Series Forecasting, or Anomaly Detection where applicable). For each objective, explicitly map the exact targetVariable (or "Unsupervised (No Target)"), relevant predictorVariables from the dataset's actual columns, excludedColumns (e.g., IDs or data-leakage risks), evaluationMetrics, and 3-4 rankedAlgorithms ordered 1, 2, 3... where rank 1 has isTopPick=true and others have isTopPick=false. Provide deep technical justifications tied to this dataset's exact shape and features.
-4. statisticalTechniques: Recommend 4-6 rigorous statistical tests and diagnostic methods (e.g., VIF multicollinearity, Chi-Square, ANOVA, Spearman/Pearson correlation, Shapiro-Wilk, PCA, seasonal decomposition, etc.) tied to specific columns in this dataset.
-5. businessImpactAndRisks: Connect each objective to concrete real-world business applications, strategic decisions, and measurable KPIs, plus 4-5 critical data assumptions, limitations, bias/leakage risks, and mitigations.`;
+  const requestPayloadJson = buildCompactAnalysisPayload(payload);
+  const userPrompt = `Analyze this dataset summary and return JSON:\n${requestPayloadJson}`;
 
-  const userPrompt = `Analyze the following dataset profile and return a complete structured advisory report:\n\n${buildAnalysisPrompt(payload)}`;
-
-  const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+  const candidateModels = ['gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
   let lastError: unknown;
+  const startTime = performance.now();
 
-  for (const model of modelsToTry) {
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  for (const model of candidateModels) {
+    for (let attempt = 0; attempt <= 1; attempt++) {
       try {
         const response = await ai.models.generateContent({
           model,
           contents: userPrompt,
-          config: {
-            systemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: advisoryResponseSchema,
-          },
+          config: buildConfigForModel(model, systemInstruction),
         });
 
         const rawText = response.text;
@@ -323,11 +383,30 @@ Requirements for each section:
           throw new Error('Model returned an empty response.');
         }
 
-        const parsed = JSON.parse(rawText) as AIAdvisoryReport;
-        return parsed;
+        const advisory = parseGeminiJsonResponse(rawText);
+        const latencyMs = Math.round(performance.now() - startTime);
+
+        return {
+          advisory,
+          trace: {
+            modelUsed: model,
+            latencyMs,
+            fromCache: false,
+            completedAt: new Date().toISOString(),
+            systemInstruction,
+            requestPayloadJson: JSON.stringify(JSON.parse(requestPayloadJson), null, 2),
+            rawResponseJson: JSON.stringify(advisory, null, 2),
+          },
+        };
       } catch (err: unknown) {
         lastError = err;
         const msg = err instanceof Error ? err.message : String(err);
+
+        const isModelNotFound =
+          msg.includes('404') ||
+          msg.includes('NOT_FOUND') ||
+          msg.includes('no longer available');
+
         const isTransient =
           msg.includes('429') ||
           msg.includes('503') ||
@@ -336,20 +415,137 @@ Requirements for each section:
           msg.includes('UNAVAILABLE') ||
           msg.includes('timeout');
 
-        if (attempt < maxRetries && isTransient) {
-          await sleep(800 * Math.pow(2, attempt));
+        if (isModelNotFound) {
+          break;
+        }
+
+        if (attempt === 0 && isTransient) {
+          await sleep(700);
           continue;
         }
-        // If 503 UNAVAILABLE persists on primary model, break inner loop to try fallback model
+
         if (isTransient) {
           break;
         }
+
         throw err;
       }
     }
   }
 
   throw lastError;
+}
+
+async function generateChatAnswerServerSide(
+  ai: GoogleGenAI,
+  params: {
+    question: string;
+    payload: AnalyzeRequestPayload;
+    advisory: AIAdvisoryReport | null;
+    history: DatasetChatMessage[];
+  },
+): Promise<{ answer: string; latencyMs: number; modelUsed: string }> {
+  const compactSchema = buildCompactAnalysisPayload(params.payload);
+  const advisoryContext = params.advisory
+    ? JSON.stringify({
+        domain: params.advisory.datasetOverview.inferredDomain,
+        objectives: params.advisory.analyticalObjectives.map((o) => ({
+          title: o.title,
+          target: o.targetVariable,
+          topModel: o.rankedAlgorithms.find((r) => r.rank === 1)?.algorithmName,
+        })),
+      })
+    : 'Not yet generated';
+
+  const recentHistory = params.history
+    .slice(-4)
+    .map((m) => `${m.role === 'user' ? 'User' : 'Advisor'}: ${m.content}`)
+    .join('\n');
+
+  const systemInstruction = `You are an expert Data Science Advisor answering follow-up questions about a specific tabular dataset.
+Reference exact column names from the dataset schema. Keep responses crisp, technical, and practical. If asked for Python code, provide clean scikit-learn/pandas starter code using exact column names.`;
+
+  const prompt = `Dataset Schema Summary:\n${compactSchema}\n\nCurrent Advisory Context:\n${advisoryContext}\n\n${
+    recentHistory ? `Recent Conversation:\n${recentHistory}\n\n` : ''
+  }User Question: ${params.question}`;
+
+  const candidateModels = ['gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+  const startTime = performance.now();
+  let lastError: unknown;
+
+  for (const model of candidateModels) {
+    try {
+      const config: Record<string, unknown> = { systemInstruction };
+      if (model === 'gemini-2.5-flash') {
+        config.thinkingConfig = { thinkingBudget: 0 };
+      } else if (model === 'gemini-4-hydrogen') {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
+
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config,
+      });
+
+      const answer = (response.text || '').trim();
+      if (!answer) {
+        throw new Error('Empty response received.');
+      }
+
+      return {
+        answer,
+        latencyMs: Math.round(performance.now() - startTime),
+        modelUsed: model,
+      };
+    } catch (err: unknown) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        msg.includes('404') ||
+        msg.includes('NOT_FOUND') ||
+        msg.includes('no longer available') ||
+        msg.includes('503') ||
+        msg.includes('UNAVAILABLE')
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError;
+}
+
+function sendGeminiError(res: express.Response, err: unknown, fallbackLabel: string) {
+  const message = err instanceof Error ? err.message : fallbackLabel;
+  console.error('[Gemini API Error]:', message);
+
+  if (
+    message.includes('API_KEY_INVALID') ||
+    message.includes('PERMISSION_DENIED') ||
+    message.includes('403')
+  ) {
+    res.status(403).json({
+      error:
+        'Gemini API authentication failed. Please check your GEMINI_API_KEY in the Settings > Secrets panel.',
+    });
+    return;
+  }
+  if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+    res.status(429).json({
+      error: 'Gemini API rate limit reached. Please wait a moment and click Regenerate Analysis.',
+    });
+    return;
+  }
+  if (message.includes('503') || message.includes('UNAVAILABLE')) {
+    res.status(503).json({
+      error:
+        'The Gemini AI service is temporarily experiencing high demand. Please click Regenerate Analysis in a few seconds.',
+    });
+    return;
+  }
+  res.status(500).json({ error: message });
 }
 
 async function startServer() {
@@ -381,40 +577,59 @@ async function startServer() {
     if (!ai) {
       res.status(503).json({
         error:
-          'Gemini API key is not configured on the server. Please add GEMINI_API_KEY in the Settings > Secrets panel.',
+          'Gemini API key is not configured. Please check GEMINI_API_KEY in the Settings > Secrets panel.',
       });
       return;
     }
 
     try {
-      const advisory = await generateAdvisoryWithRetry(ai, payload);
-      res.json({ advisory });
+      const result = await generateAdvisoryServerSide(ai, payload);
+      res.json(result);
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to analyze dataset with Gemini.';
-      console.error('[POST /api/analyze] Error:', message);
+      sendGeminiError(res, err, 'Unable to complete Gemini analysis.');
+    }
+  });
 
-      if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED') || message.includes('403')) {
-        res.status(403).json({
-          error: 'Gemini API authentication failed. Please check your GEMINI_API_KEY in Settings > Secrets.',
-        });
-        return;
-      }
-      if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
-        res.status(429).json({
-          error: 'Gemini API rate limit reached. Please wait a moment and click Regenerate Analysis.',
-        });
-        return;
-      }
-      if (message.includes('503') || message.includes('UNAVAILABLE')) {
-        res.status(503).json({
-          error:
-            'The Gemini AI service is temporarily experiencing high demand. Please click Regenerate Analysis in a few seconds.',
-        });
-        return;
-      }
-      res.status(500).json({
-        error: `Analysis failed: ${message}`,
+  app.post('/api/chat', async (req, res) => {
+    const body = req.body as
+      | {
+          question?: string;
+          payload?: AnalyzeRequestPayload;
+          advisory?: AIAdvisoryReport | null;
+          history?: DatasetChatMessage[];
+        }
+      | undefined;
+
+    if (
+      !body ||
+      typeof body.question !== 'string' ||
+      !body.question.trim() ||
+      !body.payload ||
+      !Array.isArray(body.payload.columns)
+    ) {
+      res.status(400).json({ error: 'Invalid chat request payload.' });
+      return;
+    }
+
+    const ai = createGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'Gemini API key is not configured. Please check GEMINI_API_KEY in the Settings > Secrets panel.',
       });
+      return;
+    }
+
+    try {
+      const result = await generateChatAnswerServerSide(ai, {
+        question: body.question.trim(),
+        payload: body.payload,
+        advisory: body.advisory ?? null,
+        history: Array.isArray(body.history) ? body.history : [],
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      sendGeminiError(res, err, 'Unable to answer question right now.');
     }
   });
 

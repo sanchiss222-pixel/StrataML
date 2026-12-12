@@ -105,9 +105,15 @@ export interface ExcludedColumn {
 export interface RankedAlgorithm {
   rank: number;
   algorithmName: string;
+  objectiveMatched: string;
+  suitabilityScore: number;
   isTopPick: boolean;
   fitSummary: string;
   technicalJustification: string;
+  pros: string[];
+  cons: string[];
+  trainingSpeed: 'Fast' | 'Moderate' | 'Slow';
+  idealUseCase: string;
   hyperparameterFocus: string[];
   interpretabilityLevel: 'High' | 'Medium' | 'Low';
 }
@@ -168,4 +174,26 @@ export interface AnalyzeRequestPayload {
   overallCompletenessPct: number;
   columns: ColumnProfile[];
   sampleRows: Record<string, string | number | boolean | null>[];
+}
+
+export interface GeminiExecutionTrace {
+  modelUsed: string;
+  latencyMs: number;
+  fromCache?: boolean;
+  completedAt: string;
+  systemInstruction: string;
+  requestPayloadJson: string;
+  rawResponseJson: string;
+}
+
+export interface GeminiAnalysisResult {
+  advisory: AIAdvisoryReport;
+  trace: GeminiExecutionTrace;
+}
+
+export interface DatasetChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  latencyMs?: number;
 }
